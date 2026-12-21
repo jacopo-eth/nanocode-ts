@@ -1720,7 +1720,6 @@ export function compose<E extends Env>(
         return {
           ...meta,
           active_running: true,
-          ...(this.cancelled.has(request.request_id) ? { active_cancelled: true } : {}),
         }
       }
       if (request.events !== undefined && request.scope === ownerScope) {
