@@ -56,7 +56,6 @@ export type ReadMeta = {
   lease_fresh?: boolean | undefined
   metadata: Record<string, string>
   pending_turns: Lease.PendingTurn[]
-  recent_events?: Contracts.LogPage | undefined
   /** The gate log reads of a read-only open, run by readOpen in the same object call. */
   read_ahead?: Lease.ReadAhead[] | undefined
   recorded: boolean
@@ -140,7 +139,6 @@ export type AgentSessionStub = RemoteSql.Stub & {
   }): Promise<Lease.Deleted | Lease.Stale | { kind: 'recorded' }>
   readMeta(request: { scope: string }): Promise<ReadMeta | Lease.Deleted>
   readOpen(request: {
-    events?: { after: number; limit: number; max_bytes: number } | undefined
     request_id?: string | undefined
     scope: string
     skip_read_ahead?: boolean | undefined
@@ -3321,37 +3319,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
       declare()
       if (!ref.watched) {
-        if (
-          ref.hadRecovery &&
-          events.some((entry) => {
-            let o: unknown = entry.event
-            if (typeof o === 'string') {
-              try {
-                o = JSON.parse(o)
-              } catch {
-                return false
-              }
-            }
-            const ev =
-              o &&
-              typeof o === 'object' &&
-              (o as { source?: unknown }).source === 'agent' &&
-              (o as { event?: unknown }).event
-                ? (o as { event: Record<string, unknown> }).event
-                : (o as Record<string, unknown> | null)
-            const t = ev?.type
-            return (
-              t === 'tool.result' ||
-              t === 'turn.completed' ||
-              t === 'assistant.message' ||
-              (t === 'model.call.completed' &&
-                Number(
-                  (ev?.payload as { usage?: { output_tokens?: unknown } } | undefined)?.usage
-                    ?.output_tokens ?? 0,
-                ) > 0)
-            )
-          })
-        ) {
+        if (ref.hadRecovery && Lease.progressed(events)) {
           ref.hadRecovery = false
           enqueuePublished(() => ({ bytes, events }))
         }
@@ -5427,7 +5395,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     let after = 0
     const seenCodex = new Map<string, number>()
     for (;;) {
-      const page = await runtime.page(scope, after, pageSize, { request_id: report.request_id })
+      const page = await runtime.page(scope, after, pageSize, {
+        max_bytes: eventPageDefaultBytes,
+        request_id: report.request_id,
+      })
       const events = codexCalls ? enrichCodexCalls(page.events, codexCalls, seenCodex) : page.events
       for (const logged of events) {
         const inner = (logged.event as { event?: { payload?: unknown; type?: unknown } }).event
@@ -5696,18 +5667,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (warmPage) {
         page = warmPage
       } else {
-        const meta = Lease.alive(
-          await stub.readOpen({ events: { after, limit, max_bytes: maxBytes }, scope }),
-        )
+        const meta = Lease.alive(await stub.readOpen({ scope }))
         runConfig = meta.metadata.run_config
         codexCalls = meta.metadata.codex_calls
         hasSubagentEvents = meta.has_subagent_events ?? false
-        if (
-          meta.recent_events !== undefined &&
-          !(after > 0 && codexCalls && hasZeroUsageModelCall(meta.recent_events.events))
-        ) {
-          page = meta.recent_events
-        } else if (!meta.has_gates) {
+        if (!meta.has_gates) {
           page = { events: [], has_more: false, next_cursor: after }
         } else {
           const runtime = await openReadOnlyRuntime(meta, env, params)
