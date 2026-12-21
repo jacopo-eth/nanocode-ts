@@ -47,7 +47,6 @@ import {
 } from './SessionOptions.ts'
 
 export type ReadMeta = {
-  active_cancelled?: boolean | undefined
   active_running?: boolean | undefined
   attached_hands: Lease.AttachedHand[]
   deleted?: true | undefined
@@ -56,7 +55,6 @@ export type ReadMeta = {
   lease_fresh?: boolean | undefined
   metadata: Record<string, string>
   pending_turns: Lease.PendingTurn[]
-  recent_events?: Contracts.LogPage | undefined
   /** The gate log reads of a read-only open, run by readOpen in the same object call. */
   read_ahead?: Lease.ReadAhead[] | undefined
   recorded: boolean
@@ -140,7 +138,6 @@ export type AgentSessionStub = RemoteSql.Stub & {
   }): Promise<Lease.Deleted | Lease.Stale | { kind: 'recorded' }>
   readMeta(request: { scope: string }): Promise<ReadMeta | Lease.Deleted>
   readOpen(request: {
-    events?: { after: number; limit: number; max_bytes: number } | undefined
     request_id?: string | undefined
     scope: string
     skip_read_ahead?: boolean | undefined
@@ -255,6 +252,7 @@ type ActiveDrive = {
   onCancel: (id: string) => void
   onEvict: () => void
   release: () => void
+  report?: Contracts.TurnReport
   requestId: string
   runtime: AgentRuntime.AgentRuntime
   steer: (steer: Lease.PendingSteer) => Promise<void>
@@ -830,13 +828,23 @@ export function invalidTurn(
     return json({ error: 'subagents are disabled for this app' }, 400)
   if (input.payer !== undefined && !options.offered.includes(input.payer as Contracts.Payer))
     return json({ error: `payer must be one of ${options.offered.join(', ')}` }, 400)
-  if (
-    input.images !== undefined &&
-    (!Array.isArray(input.images) ||
-      input.images.length > 8 ||
-      input.images.some((path) => typeof path !== 'string'))
-  )
-    return json({ error: 'images must be at most 8 workspace paths' }, 400)
+  for (const key of ['images', 'files'] as const) {
+    const paths = input[key]
+    if (
+      paths !== undefined &&
+      (!Array.isArray(paths) || paths.length > 8 || paths.some((path) => typeof path !== 'string'))
+    )
+      return json({ error: key + ' must be at most 8 workspace paths' }, 400)
+  }
+  const files = (input.files as readonly string[] | undefined)?.length ?? 0
+  const images = (input.images as readonly string[] | undefined)?.length ?? 0
+  if (files > 0 && images + files > Files.maxPromptAttachments)
+    return json(
+      {
+        error: `images and files take at most ${Files.maxPromptAttachments} workspace paths together`,
+      },
+      400,
+    )
   return undefined
 }
 
@@ -1568,6 +1576,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
   }
 
   async function persistTurnReport(persistOptions: {
+    active?: ActiveDrive
     clearAlarm?: boolean | undefined
     clearCancelled?: boolean | undefined
     env: E
@@ -1638,6 +1647,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         })
         .catch(() => undefined)
     }
+    if (persistOptions.active) persistOptions.active.report = full
     await notifyTurnComplete(ref, env, scope, sessionId, requestId, full)
   }
 
@@ -1688,6 +1698,27 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         : {}),
       scope,
     })
+  }
+
+  async function promptMedia(
+    input: Record<string, unknown>,
+    descriptor: App.SessionDescriptor,
+    fs: () => SqlFileSystem.SqlFileSystem,
+  ): Promise<{ images?: string[]; files?: Contracts.PromptFile[] }> {
+    const imagesRequested = Array.isArray(input.images) && input.images.length > 0
+    const filesRequested = Array.isArray(input.files) && input.files.length > 0
+    if (
+      app.workspace === false ||
+      (!imagesRequested && !filesRequested) ||
+      (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
+    )
+      return {}
+    const { images, files } = await Files.promptMedia(
+      fs(),
+      { images: input.images, files: input.files },
+      { root: app.workspace?.cwd ?? '/workspace' },
+    )
+    return { ...(images.length ? { images } : {}), ...(files.length ? { files } : {}) }
   }
 
   async function buildShell(
@@ -2744,6 +2775,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (ref.cancelled.has(activeId)) {
           await runtime.cancel(scope, activeId, {}).catch(() => undefined)
           await persistTurnReport({
+            active: driveEntry,
             env: ref.env,
             epoch: ref.epoch,
             ref,
@@ -2835,6 +2867,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         if (driven.finished) {
           const wasCancelled = ref.cancelled.delete(activeId)
           await persistTurnReport({
+            active: driveEntry,
             clearAlarm: Boolean(
               ref.clearAlarmOnFinish && pending.length <= 1 && ref.pendingSteers.length === 0,
             ),
@@ -2979,23 +3012,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         await runtime.setThinking(parsed.thinking as Contracts.Thinking)
         ref.descriptor.thinking = parsed.thinking as Contracts.Thinking
       }
-      const images =
-        app.workspace === false ||
-        !Array.isArray(parsed.images) ||
-        parsed.images.length === 0 ||
-        !parsed.images.every((path): path is string => typeof path === 'string') ||
-        (ref.descriptor.provider === 'codex' && workersAiModel(ref.descriptor.model))
-          ? []
-          : await Files.promptImages(
-              workspaceFs(remoteSql, scope, ref.descriptor, ref.env),
-              parsed.images,
-              {
-                root: app.workspace?.cwd ?? '/workspace',
-              },
-            )
+      const media = await promptMedia(parsed, ref.descriptor, () =>
+        workspaceFs(remoteSql, scope, ref.descriptor, ref.env),
+      )
       await runtime.submit(scope, {
         ...(parsed.hand === undefined ? {} : { hand: parsed.hand as string }),
-        ...(images.length ? { images } : {}),
+        ...media,
         ...(Number.isSafeInteger(parsed.instruction_revision)
           ? { instruction_revision: parsed.instruction_revision as number }
           : {}),
@@ -3321,37 +3343,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       }
       declare()
       if (!ref.watched) {
-        if (
-          ref.hadRecovery &&
-          events.some((entry) => {
-            let o: unknown = entry.event
-            if (typeof o === 'string') {
-              try {
-                o = JSON.parse(o)
-              } catch {
-                return false
-              }
-            }
-            const ev =
-              o &&
-              typeof o === 'object' &&
-              (o as { source?: unknown }).source === 'agent' &&
-              (o as { event?: unknown }).event
-                ? (o as { event: Record<string, unknown> }).event
-                : (o as Record<string, unknown> | null)
-            const t = ev?.type
-            return (
-              t === 'tool.result' ||
-              t === 'turn.completed' ||
-              t === 'assistant.message' ||
-              (t === 'model.call.completed' &&
-                Number(
-                  (ev?.payload as { usage?: { output_tokens?: unknown } } | undefined)?.usage
-                    ?.output_tokens ?? 0,
-                ) > 0)
-            )
-          })
-        ) {
+        if (ref.hadRecovery && Lease.progressed(events)) {
           ref.hadRecovery = false
           enqueuePublished(() => ({ bytes, events }))
         }
@@ -4222,20 +4214,12 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             }
           }
         }
-        const images =
-          app.workspace === false ||
-          !Array.isArray(input.images) ||
-          input.images.length === 0 ||
-          (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
-            ? []
-            : await Files.promptImages(
-                workspaceFs(session.remoteSql, scope, descriptor, env),
-                input.images,
-                { root: app.workspace?.cwd ?? '/workspace' },
-              )
+        const media = await promptMedia(input, descriptor, () =>
+          workspaceFs(session.remoteSql, scope, descriptor, env),
+        )
         const submitted = await session.runtime.submit(scope, {
           ...(input.hand === undefined ? {} : { hand: input.hand as string }),
-          ...(images.length ? { images } : {}),
+          ...media,
           ...(Number.isSafeInteger(input.instruction_revision)
             ? { instruction_revision: input.instruction_revision as number }
             : {}),
@@ -4433,21 +4417,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                 },
               }
 
-            const images =
-              app.workspace === false ||
-              !Array.isArray(input.images) ||
-              input.images.length === 0 ||
-              (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
-                ? []
-                : await Files.promptImages(
-                    workspaceFs(session.remoteSql, scope, descriptor, env),
-                    input.images,
-                    { root: app.workspace?.cwd ?? '/workspace' },
-                  )
+            const media = await promptMedia(input, descriptor, () =>
+              workspaceFs(session.remoteSql, scope, descriptor, env),
+            )
 
             const submitted = await session.runtime.submit(scope, {
               ...(input.hand === undefined ? {} : { hand: input.hand as string }),
-              ...(images.length ? { images } : {}),
+              ...media,
               ...(Number.isSafeInteger(input.instruction_revision)
                 ? { instruction_revision: input.instruction_revision as number }
                 : {}),
@@ -4670,21 +4646,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
                   ),
                 }
 
-              const images =
-                app.workspace === false ||
-                !Array.isArray(input.images) ||
-                input.images.length === 0 ||
-                (descriptor.provider === 'codex' && workersAiModel(descriptor.model))
-                  ? []
-                  : await Files.promptImages(
-                      workspaceFs(session.remoteSql, scope, descriptor, env),
-                      input.images,
-                      { root: app.workspace?.cwd ?? '/workspace' },
-                    )
+              const media = await promptMedia(input, descriptor, () =>
+                workspaceFs(session.remoteSql, scope, descriptor, env),
+              )
 
               const submitted = await session.runtime.submit(scope, {
                 ...(input.hand === undefined ? {} : { hand: input.hand as string }),
-                ...(images.length ? { images } : {}),
+                ...media,
                 ...(Number.isSafeInteger(input.instruction_revision)
                   ? { instruction_revision: input.instruction_revision as number }
                   : {}),
@@ -5226,7 +5194,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         const ids = new Set<string>()
         for (const item of pending) ids.add(item.report.request_id)
         for (const item of deferredQueued) ids.add(item.request_id)
-        for (const item of session.ref.pendingSteers) ids.add(item.request_id)
+        const steers = session.ref.pendingSteers.splice(0)
+        for (const item of steers) ids.add(item.request_id)
         for (const requestId of ids) {
           await failTurnCleanly({
             code: 'crash_loop',
@@ -5246,6 +5215,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
             await notifyChildParent(session.ref, requestId, { detail: message, status: 'failed' })
           }
         }
+        await ackSteers(
+          session.ref,
+          steers.map((steer) => steer.id),
+        )
         await delivery.flush()
         await stub.setAlarm({ delay_ms: null, epoch: session.epoch }).catch(() => undefined)
         await evict(key, session)
@@ -5422,7 +5395,10 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     let after = 0
     const seenCodex = new Map<string, number>()
     for (;;) {
-      const page = await runtime.page(scope, after, pageSize, { request_id: report.request_id })
+      const page = await runtime.page(scope, after, pageSize, {
+        max_bytes: eventPageDefaultBytes,
+        request_id: report.request_id,
+      })
       const events = codexCalls ? enrichCodexCalls(page.events, codexCalls, seenCodex) : page.events
       for (const logged of events) {
         const inner = (logged.event as { event?: { payload?: unknown; type?: unknown } }).event
@@ -5450,6 +5426,14 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       after = page.next_cursor
     }
     if (message === undefined) return report
+
+    const original = (report.ok as { usage?: Record<string, unknown> } | undefined)?.usage
+    const cost: Record<string, unknown> = {}
+    if (original && Object.entries(usage).every(([key, count]) => original[key] === count)) {
+      if ('cost_status' in original) cost.cost_status = original.cost_status
+      if ('estimated_cost' in original) cost.estimated_cost = original.estimated_cost
+    }
+
     return {
       ok: {
         session_id: sessionId,
@@ -5457,7 +5441,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
         // id and output), so the model the turn was submitted with stands in.
         model: model ?? submittedModel,
         message,
-        usage,
+        usage: { ...usage, ...cost },
       },
       request_id: report.request_id,
       status: report.status,
@@ -5476,10 +5460,8 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
     let active = driving.get(key)
     if (active) {
       if (active.requestId === requestId && isDriveFreshForRead(active)) {
-        return json({
-          request_id: requestId,
-          status: active.cancelRequested.has(requestId) ? 'cancelled' : 'running',
-        })
+        if (active.report?.request_id === requestId) return json(active.report)
+        return json({ request_id: requestId, status: 'running' })
       }
       if (active.requestId !== requestId && isDriveStale(active)) {
         await reclaimZombieDrive(key, active)
@@ -5492,6 +5474,13 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       held.ref.stub = stub
       const found = await withWarmRead(key, held.runtime, async () => {
         const turn = await held.runtime.turn(scope, requestId).catch(() => null)
+        if (turn?.report.status === 'completed' && !turn.report.ok) {
+          const meta = Lease.alive(
+            await stub.readOpen({ request_id: requestId, scope, skip_read_ahead: true }),
+          )
+          if (meta.turn_report !== undefined)
+            return JSON.parse(meta.turn_report) as Contracts.TurnReport
+        }
         return (
           turn &&
           reported(
@@ -5521,10 +5510,7 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       active = undefined
     }
     if (meta.active_running) {
-      return json({
-        request_id: requestId,
-        status: meta.active_cancelled ? 'cancelled' : 'running',
-      })
+      return json({ request_id: requestId, status: 'running' })
     }
     const queuedTurn = meta.pending_turns.find((entry) => entry.request_id === requestId)
     if (queuedTurn) {
@@ -5691,18 +5677,11 @@ export function create<E extends App.Env>(options: create.Options<E>): create.Re
       if (warmPage) {
         page = warmPage
       } else {
-        const meta = Lease.alive(
-          await stub.readOpen({ events: { after, limit, max_bytes: maxBytes }, scope }),
-        )
+        const meta = Lease.alive(await stub.readOpen({ scope }))
         runConfig = meta.metadata.run_config
         codexCalls = meta.metadata.codex_calls
         hasSubagentEvents = meta.has_subagent_events ?? false
-        if (
-          meta.recent_events !== undefined &&
-          !(after > 0 && codexCalls && hasZeroUsageModelCall(meta.recent_events.events))
-        ) {
-          page = meta.recent_events
-        } else if (!meta.has_gates) {
+        if (!meta.has_gates) {
           page = { events: [], has_more: false, next_cursor: after }
         } else {
           const runtime = await openReadOnlyRuntime(meta, env, params)
